@@ -24,7 +24,7 @@ except Exception:
 
 
 
-VERSION_LAUNCHER = "1.9.2"
+VERSION_LAUNCHER = "1.9.3"
 
 
 _REQUIRED = {
