@@ -435,7 +435,7 @@ def get_target_connection(tunnel, target: str):
     )
 
 
-def hub_run_pipeline(target: str, app, log, on_done, sync_customer: bool = True, sync_agreement: bool = True, sync_sap_filter: bool = False, sync_identifier_version: bool = False, sync_sap_old_plan: bool = False, sync_old_agreement_id_map: bool = False):
+def hub_run_pipeline(target: str, app, log, on_done, sync_customer: bool = True, sync_agreement: bool = True, sync_sap_filter: bool = False, sync_identifier_version: bool = False, sync_sap_old_plan: bool = False, sync_old_agreement_id_map: bool = False, sync_change_billing_frequency: bool = False):
     import psycopg2
     from io import StringIO
     import csv as _csv
@@ -457,17 +457,22 @@ def hub_run_pipeline(target: str, app, log, on_done, sync_customer: bool = True,
     sap_old_plan_tgt       = sap_old_plan_src
     old_agreement_src      = os.getenv("OLD_AGREEMENT_ID_MAP_TABLE",      "old_agreement_id_map")
     old_agreement_tgt      = old_agreement_src
+    cbf_src                = os.getenv("CBF_SOURCE_TABLE", "z_temp_analisi_change_billing_freq")
+    cbf_tgt                = os.getenv("CBF_TARGET_TABLE", "kraken_change_billing_frequency")
+    cbf_columns            = ["number", "ledger_id", "valid_from", "previous_trigger",
+                              '"trigger"', "external_identifier", "created_at"]
 
-    def _bulk_transfer(hub_conn, int_conn, src_table, tgt_table, do_truncate=True, cascade_source=None):
+    def _bulk_transfer(hub_conn, int_conn, src_table, tgt_table, do_truncate=True, cascade_source=None, select_columns=None, cascade=True):
         """Trasferisce una tabella da HUB a Integration via bulk copy."""
         if do_truncate:
-            log(f"\n[INFO] Truncate CASCADE '{tgt_table}' ...", "info")
+            _trunc_sql = f"TRUNCATE TABLE {tgt_table} CASCADE;" if cascade else f"TRUNCATE TABLE {tgt_table};"
+            log(f"\n[INFO] {_trunc_sql.rstrip(';')} ...", "info")
             cur = int_conn.cursor()
             try:
-                cur.execute(f"TRUNCATE TABLE {tgt_table} CASCADE;")
+                cur.execute(_trunc_sql)
                 int_conn.commit()
                 cur.close()
-                log(f"[OK] Truncate CASCADE eseguito.", "ok")
+                log(f"[OK] Truncate{' CASCADE' if cascade else ''} eseguito.", "ok")
             except psycopg2.Error as e:
                 int_conn.rollback(); cur.close()
                 raise e
@@ -479,13 +484,18 @@ def hub_run_pipeline(target: str, app, log, on_done, sync_customer: bool = True,
         hub_cur_meta = hub_conn.cursor()
         hub_cur_meta.execute(f"SELECT COUNT(*) FROM {src_table}")
         total_count = hub_cur_meta.fetchone()[0]
-        hub_cur_meta.execute(f"SELECT * FROM {src_table} LIMIT 0")
-        columns = [d[0] for d in hub_cur_meta.description]
+        if select_columns:
+            columns = list(select_columns)
+            _select_list = ", ".join(columns)
+        else:
+            hub_cur_meta.execute(f"SELECT * FROM {src_table} LIMIT 0")
+            columns = [d[0] for d in hub_cur_meta.description]
+            _select_list = "*"
         hub_cur_meta.close()
         log(f"[INFO] {src_table}: {total_count} righe totali da trasferire.", "info")
 
         hub_cur = hub_conn.cursor(f"bulk_cursor_{src_table}")
-        hub_cur.execute(f"SELECT * FROM {src_table}")
+        hub_cur.execute(f"SELECT {_select_list} FROM {src_table}")
 
         import time
         BATCH_SIZE   = 10000
@@ -579,7 +589,7 @@ def hub_run_pipeline(target: str, app, log, on_done, sync_customer: bool = True,
         # Guardia: almeno una tabella deve essere selezionata
         if not sync_customer and not sync_agreement and not sync_sap_filter \
                 and not sync_identifier_version and not sync_sap_old_plan \
-                and not sync_old_agreement_id_map:
+                and not sync_old_agreement_id_map and not sync_change_billing_frequency:
             log("[WARN] Nessuna tabella selezionata — operazione annullata.", "warn")
             hub_conn.close(); int_conn.close(); tunnel.stop(); on_done(success=False); return
 
@@ -631,6 +641,14 @@ def hub_run_pipeline(target: str, app, log, on_done, sync_customer: bool = True,
             _bulk_transfer(hub_conn, int_conn, old_agreement_src, old_agreement_tgt, do_truncate=True)
         else:
             log("\n[INFO] Old agreement id map skippato (checkbox disabilitata).", "info")
+
+        # 7. Change billing frequency (HUB PROD -> target, TRUNCATE senza CASCADE)
+        if sync_change_billing_frequency:
+            log("\n── Change billing frequency ──", "section")
+            _bulk_transfer(hub_conn, int_conn, cbf_src, cbf_tgt, do_truncate=True,
+                           select_columns=cbf_columns, cascade=False)
+        else:
+            log("\n[INFO] Change billing frequency skippato (checkbox disabilitata).", "info")
 
         hub_conn.close()
         int_conn.close()
@@ -1344,6 +1362,7 @@ class HubProdSync(_AppBase):
         self._sync_identifier_version_var  = tkinter.BooleanVar(value=_bv("SYNC_IDENTIFIER_VERSION"))
         self._sync_sap_old_plan_var        = tkinter.BooleanVar(value=_bv("SYNC_SAP_OLD_PLAN"))
         self._sync_old_agreement_id_map_var = tkinter.BooleanVar(value=_bv("SYNC_OLD_AGREEMENT_ID_MAP"))
+        self._sync_change_billing_frequency_var = tkinter.BooleanVar(value=_bv("SYNC_CHANGE_BILLING_FREQUENCY"))
 
         _FLAG_MAP = {
             id(self._sync_customer_var):           "SYNC_CUSTOMER",
@@ -1352,6 +1371,7 @@ class HubProdSync(_AppBase):
             id(self._sync_identifier_version_var): "SYNC_IDENTIFIER_VERSION",
             id(self._sync_sap_old_plan_var):       "SYNC_SAP_OLD_PLAN",
             id(self._sync_old_agreement_id_map_var): "SYNC_OLD_AGREEMENT_ID_MAP",
+            id(self._sync_change_billing_frequency_var): "SYNC_CHANGE_BILLING_FREQUENCY",
         }
 
         def _make_row_check(par, var, label_text):
@@ -1383,6 +1403,7 @@ class HubProdSync(_AppBase):
         _make_row_check(left, self._sync_identifier_version_var,"Identifier version map")
         _make_row_check(left, self._sync_sap_old_plan_var,      "Sap old plan map")
         _make_row_check(left, self._sync_old_agreement_id_map_var, "Old agreement id map")
+        _make_row_check(left, self._sync_change_billing_frequency_var, "Change billing frequency")
 
         Frame(left, bg=BORDER, height=1).pack(fill="x", padx=14, pady=(8, 0))
 
@@ -1426,7 +1447,8 @@ class HubProdSync(_AppBase):
                   self._sync_customer_var.get(), self._sync_agreement_var.get(),
                   self._sync_sap_filter_var.get(), self._sync_identifier_version_var.get(),
                   self._sync_sap_old_plan_var.get(),
-                  self._sync_old_agreement_id_map_var.get()),
+                  self._sync_old_agreement_id_map_var.get(),
+                  self._sync_change_billing_frequency_var.get()),
             daemon=True,
         ).start()
 
